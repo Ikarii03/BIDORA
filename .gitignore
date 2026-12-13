@@ -5,9 +5,11 @@
 # Environment and secret files
 .env
 .env.*
+!.env.example
 
 # Local database backups and exports
 *.sql
+!database.sql
 *.sql.zip
 
 # Operating system files
