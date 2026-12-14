@@ -1,14 +1,19 @@
-
 <?php
 session_start();
 
 require_once "../config/db.php";
 require_once "../config/auction.php";
 
-if (!isset($_SESSION["user_id"]) || $_SESSION["role"] !== "admin") {
+if (!isset($_SESSION["user_id"]) || ($_SESSION["role"] ?? "") !== "admin") {
     header("Location: ../auth/login.php");
     exit;
 }
+
+// CSRF token used by the secure POST logout handler.
+if (empty($_SESSION["csrf_token"])) {
+    $_SESSION["csrf_token"] = bin2hex(random_bytes(32));
+}
+$logoutCsrfToken = $_SESSION["csrf_token"];
 
 finalizeExpiredAuctions($pdo);
 
@@ -228,18 +233,136 @@ function escape($value) {
             align-items: center;
             min-height: 44px;
             padding: 12px 21px;
+            border: none;
             border-radius: 7px;
             background: var(--green);
             color: white;
             text-decoration: none;
+            font-family: inherit;
             font-size: 12px;
             font-weight: 700;
+            cursor: pointer;
             transition: 0.25s;
         }
 
         .logout:hover {
             background: var(--emerald);
             transform: translateY(-2px);
+        }
+
+        /* LOGOUT CONFIRMATION MODAL */
+
+        .modal-overlay {
+            position: fixed;
+            inset: 0;
+            z-index: 1000;
+            display: none;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+            background: rgba(5, 24, 17, 0.68);
+            backdrop-filter: blur(4px);
+        }
+
+        .modal-overlay.show {
+            display: flex;
+        }
+
+        .confirm-modal {
+            width: 100%;
+            max-width: 410px;
+            padding: 30px;
+            background: var(--white);
+            border: 1px solid rgba(198, 164, 92, 0.45);
+            border-radius: 14px;
+            text-align: center;
+            box-shadow: 0 20px 60px rgba(0, 0, 0, 0.24);
+            animation: modalAppear 0.2s ease-out;
+        }
+
+        @keyframes modalAppear {
+            from {
+                opacity: 0;
+                transform: translateY(10px) scale(0.98);
+            }
+
+            to {
+                opacity: 1;
+                transform: translateY(0) scale(1);
+            }
+        }
+
+        .modal-icon {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            width: 58px;
+            height: 58px;
+            margin: 0 auto 18px;
+            border-radius: 50%;
+            background: var(--light-green);
+            color: var(--green);
+            font-size: 25px;
+        }
+
+        .confirm-modal h2 {
+            margin-bottom: 10px;
+            color: var(--green);
+            font-family: 'Playfair Display', serif;
+            font-size: 24px;
+        }
+
+        .confirm-modal p {
+            margin-bottom: 24px;
+            color: var(--muted);
+            font-size: 13px;
+            line-height: 1.7;
+        }
+
+        .modal-actions {
+            display: flex;
+            gap: 11px;
+        }
+
+        .modal-actions button {
+            flex: 1;
+            min-height: 44px;
+            padding: 11px 15px;
+            border: none;
+            border-radius: 7px;
+            font-family: inherit;
+            font-size: 12px;
+            font-weight: 800;
+            cursor: pointer;
+            transition: 0.2s;
+        }
+
+        .stay-button {
+            background: #edf1ed;
+            color: var(--green);
+        }
+
+        .stay-button:hover {
+            background: #dfe8e0;
+        }
+
+        .confirm-logout-button {
+            background: var(--green);
+            color: white;
+        }
+
+        .confirm-logout-button:hover {
+            background: var(--emerald);
+        }
+
+        @media (max-width: 420px) {
+            .confirm-modal {
+                padding: 25px 20px;
+            }
+
+            .modal-actions {
+                flex-direction: column-reverse;
+            }
         }
 
         /* WELCOME BANNER */
@@ -729,7 +852,9 @@ function escape($value) {
             <p>Welcome back, <?php echo escape($_SESSION["full_name"]); ?>!</p>
         </div>
 
-        <a href="../auth/logout.php" class="logout">Logout ↗</a>
+        <button type="button" class="logout" id="openLogoutModal">
+            Logout ↗
+        </button>
     </div>
 
     <section class="welcome">
@@ -935,6 +1060,90 @@ function escape($value) {
     </footer>
 
 </main>
+
+<!-- LOGOUT CONFIRMATION MODAL -->
+
+<div class="modal-overlay" id="logoutModal" aria-hidden="true">
+
+    <div class="confirm-modal"
+         role="dialog"
+         aria-modal="true"
+         aria-labelledby="logoutModalTitle">
+
+        <div class="modal-icon">↗</div>
+
+        <h2 id="logoutModalTitle">Log Out?</h2>
+
+        <p>
+            Are you sure you want to log out of your BIDORA Admin account?
+        </p>
+
+        <div class="modal-actions">
+
+            <button type="button"
+                    class="stay-button"
+                    id="stayLoggedIn">
+                Stay Logged In
+            </button>
+
+            <form action="../auth/logout.php"
+                  method="POST"
+                  style="flex: 1; margin: 0;">
+
+                <input type="hidden"
+                       name="csrf_token"
+                       value="<?php echo escape($logoutCsrfToken); ?>">
+
+                <button type="submit"
+                        class="confirm-logout-button"
+                        style="width: 100%;">
+                    Yes, Logout
+                </button>
+
+            </form>
+
+        </div>
+
+    </div>
+
+</div>
+
+<script>
+    const logoutModal = document.getElementById("logoutModal");
+    const openLogoutModal = document.getElementById("openLogoutModal");
+    const stayLoggedIn = document.getElementById("stayLoggedIn");
+
+    function showLogoutModal() {
+        logoutModal.classList.add("show");
+        logoutModal.setAttribute("aria-hidden", "false");
+        stayLoggedIn.focus();
+    }
+
+    function hideLogoutModal() {
+        logoutModal.classList.remove("show");
+        logoutModal.setAttribute("aria-hidden", "true");
+        openLogoutModal.focus();
+    }
+
+    openLogoutModal.addEventListener("click", showLogoutModal);
+
+    stayLoggedIn.addEventListener("click", hideLogoutModal);
+
+    logoutModal.addEventListener("click", function(event) {
+        if (event.target === logoutModal) {
+            hideLogoutModal();
+        }
+    });
+
+    document.addEventListener("keydown", function(event) {
+        if (
+            event.key === "Escape" &&
+            logoutModal.classList.contains("show")
+        ) {
+            hideLogoutModal();
+        }
+    });
+</script>
 
 </body>
 </html>

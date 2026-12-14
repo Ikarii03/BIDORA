@@ -1,32 +1,45 @@
-
 <?php
 session_start();
 
 require_once "../config/db.php";
 require_once "../config/auction.php";
 
-if (!isset($_SESSION["user_id"]) || $_SESSION["role"] !== "admin") {
+// Admin-only access
+if (
+    !isset($_SESSION["user_id"]) ||
+    ($_SESSION["role"] ?? "") !== "admin"
+) {
     header("Location: ../auth/login.php");
     exit;
 }
 
+// Finalize expired auctions
 finalizeExpiredAuctions($pdo);
 
-if (empty($_SESSION["csrf_token"])) {
+// CSRF token
+if (
+    empty($_SESSION["csrf_token"]) ||
+    !is_string($_SESSION["csrf_token"])
+) {
     $_SESSION["csrf_token"] = bin2hex(random_bytes(32));
 }
 
 function escape($value) {
-    return htmlspecialchars($value ?? "", ENT_QUOTES, "UTF-8");
+    return htmlspecialchars((string)($value ?? ""), ENT_QUOTES, "UTF-8");
 }
 
+// Handle auction cancellation
 if ($_SERVER["REQUEST_METHOD"] === "POST") {
 
     $token = $_POST["csrf_token"] ?? "";
 
-    if (!hash_equals($_SESSION["csrf_token"], $token)) {
+    if (
+        !is_string($token) ||
+        !hash_equals($_SESSION["csrf_token"], $token)
+    ) {
         $_SESSION["manage_items_message"] = "Invalid request. Please try again.";
         $_SESSION["manage_items_type"] = "error";
+
         header("Location: manage_items.php");
         exit;
     }
@@ -37,27 +50,104 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
     if (!$itemId || $action !== "cancel") {
         $_SESSION["manage_items_message"] = "Invalid action or item selected.";
         $_SESSION["manage_items_type"] = "error";
+
         header("Location: manage_items.php");
         exit;
     }
 
-    $cancelStmt = $pdo->prepare(
-        "UPDATE items
-         SET status = 'cancelled'
-         WHERE item_id = :item_id
-         AND status = 'active'
-         AND end_date > NOW()"
-    );
+    try {
 
-    $cancelStmt->execute([
-        ":item_id" => $itemId
-    ]);
+        $pdo->beginTransaction();
 
-    if ($cancelStmt->rowCount() > 0) {
-        $_SESSION["manage_items_message"] = "Auction listing successfully cancelled.";
+        // Lock the selected listing before checking its status.
+        $itemStmt = $pdo->prepare(
+            "SELECT item_id, status, end_date
+             FROM items
+             WHERE item_id = :item_id
+             FOR UPDATE"
+        );
+
+        $itemStmt->execute([
+            ":item_id" => $itemId
+        ]);
+
+        $item = $itemStmt->fetch(PDO::FETCH_ASSOC);
+
+        if (!$item) {
+            throw new Exception("The selected auction listing was not found.");
+        }
+
+        if ($item["status"] !== "active") {
+            throw new Exception(
+                "This listing cannot be cancelled because it is no longer active."
+            );
+        }
+
+        // Confirm that the auction has not expired.
+        $dateStmt = $pdo->prepare(
+            "SELECT (end_date > NOW()) AS is_not_expired
+             FROM items
+             WHERE item_id = :item_id"
+        );
+
+        $dateStmt->execute([
+            ":item_id" => $itemId
+        ]);
+
+        $dateResult = $dateStmt->fetch(PDO::FETCH_ASSOC);
+
+        if (!$dateResult || (int)$dateResult["is_not_expired"] !== 1) {
+            throw new Exception(
+                "This auction has already ended and cannot be cancelled."
+            );
+        }
+
+        // Cancel the active listing.
+        $cancelStmt = $pdo->prepare(
+            "UPDATE items
+             SET status = 'cancelled'
+             WHERE item_id = :item_id
+             AND status = 'active'
+             AND end_date > NOW()"
+        );
+
+        $cancelStmt->execute([
+            ":item_id" => $itemId
+        ]);
+
+        if ($cancelStmt->rowCount() !== 1) {
+            throw new Exception(
+                "The listing could not be cancelled. Please refresh and try again."
+            );
+        }
+
+        $pdo->commit();
+
+        $_SESSION["manage_items_message"] =
+            "Auction listing successfully cancelled.";
+
         $_SESSION["manage_items_type"] = "success";
-    } else {
-        $_SESSION["manage_items_message"] = "This listing cannot be cancelled. It may have already ended or been cancelled.";
+
+    } catch (PDOException $e) {
+
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+
+        error_log("Admin auction cancellation database error: " . $e->getMessage());
+
+        $_SESSION["manage_items_message"] =
+            "A database error occurred. Please try again.";
+
+        $_SESSION["manage_items_type"] = "error";
+
+    } catch (Exception $e) {
+
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+
+        $_SESSION["manage_items_message"] = $e->getMessage();
         $_SESSION["manage_items_type"] = "error";
     }
 
@@ -65,13 +155,16 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
     exit;
 }
 
+// Retrieve messages
 $message = $_SESSION["manage_items_message"] ?? "";
 $messageType = $_SESSION["manage_items_type"] ?? "";
 
 unset($_SESSION["manage_items_message"]);
 unset($_SESSION["manage_items_type"]);
 
-$filter = $_GET["status"] ?? "all";
+// Listing filter
+$filterInput = $_GET["status"] ?? "all";
+$filter = is_string($filterInput) ? $filterInput : "all";
 
 $allowedFilters = ["all", "active", "ended", "cancelled"];
 
@@ -79,7 +172,9 @@ if (!in_array($filter, $allowedFilters, true)) {
     $filter = "all";
 }
 
+// Retrieve auction listings
 if ($filter === "all") {
+
     $itemsStmt = $pdo->query(
         "SELECT
             items.item_id,
@@ -102,7 +197,9 @@ if ($filter === "all") {
          GROUP BY items.item_id
          ORDER BY items.item_id DESC"
     );
+
 } else {
+
     $itemsStmt = $pdo->prepare(
         "SELECT
             items.item_id,
@@ -132,23 +229,27 @@ if ($filter === "all") {
     ]);
 }
 
-$items = $itemsStmt->fetchAll();
-
+$items = $itemsStmt->fetchAll(PDO::FETCH_ASSOC);
 $totalDisplayed = count($items);
 ?>
 
 <!DOCTYPE html>
 <html lang="en">
+
 <head>
+
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
     <title>Manage Items | BIDORA</title>
 
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700;800&display=swap" rel="stylesheet">
 
     <style>
+
         * {
             box-sizing: border-box;
             margin: 0;
@@ -180,6 +281,10 @@ $totalDisplayed = count($items);
 
         a {
             text-decoration: none;
+        }
+
+        button {
+            font: inherit;
         }
 
         .container {
@@ -533,6 +638,116 @@ $totalDisplayed = count($items);
             font-weight: 800;
         }
 
+        /* CONFIRMATION MODAL */
+
+        .modal-overlay {
+            position: fixed;
+            inset: 0;
+            z-index: 1000;
+            display: none;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+            background: rgba(5, 24, 17, 0.68);
+            backdrop-filter: blur(4px);
+        }
+
+        .modal-overlay.show {
+            display: flex;
+        }
+
+        .confirm-modal {
+            width: 100%;
+            max-width: 420px;
+            padding: 30px;
+            background: white;
+            border: 1px solid rgba(198, 164, 92, 0.45);
+            border-radius: 14px;
+            text-align: center;
+            box-shadow: 0 20px 60px rgba(0, 0, 0, 0.24);
+            animation: modalAppear 0.2s ease-out;
+        }
+
+        @keyframes modalAppear {
+            from {
+                opacity: 0;
+                transform: translateY(10px) scale(0.98);
+            }
+
+            to {
+                opacity: 1;
+                transform: translateY(0) scale(1);
+            }
+        }
+
+        .modal-icon {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            width: 58px;
+            height: 58px;
+            margin: 0 auto 18px;
+            border-radius: 50%;
+            background: #f8e9e9;
+            color: var(--red);
+            font-size: 27px;
+            font-weight: 800;
+        }
+
+        .confirm-modal h2 {
+            color: var(--green);
+            font-family: "Playfair Display", serif;
+            font-size: 24px;
+            margin-bottom: 10px;
+        }
+
+        .confirm-modal p {
+            color: var(--muted);
+            font-size: 13px;
+            line-height: 1.7;
+            margin-bottom: 24px;
+        }
+
+        .modal-actions {
+            display: flex;
+            gap: 11px;
+        }
+
+        .modal-actions button {
+            flex: 1;
+            min-height: 44px;
+            padding: 11px 15px;
+            border: none;
+            border-radius: 7px;
+            font-size: 12px;
+            font-weight: 800;
+            cursor: pointer;
+            transition: 0.2s;
+        }
+
+        .cancel-modal-button {
+            background: #edf1ed;
+            color: var(--green);
+        }
+
+        .cancel-modal-button:hover {
+            background: #dfe8e0;
+        }
+
+        .confirm-cancel-button {
+            background: var(--red);
+            color: white;
+        }
+
+        .confirm-cancel-button:hover {
+            background: #853333;
+        }
+
+        .confirm-cancel-button:disabled {
+            opacity: 0.65;
+            cursor: not-allowed;
+        }
+
         /* TABLETS */
 
         @media (max-width: 1024px) {
@@ -624,6 +839,14 @@ $totalDisplayed = count($items);
             .section-heading h2 {
                 font-size: 21px;
             }
+
+            .confirm-modal {
+                padding: 25px 20px;
+            }
+
+            .modal-actions {
+                flex-direction: column-reverse;
+            }
         }
 
         @media (max-width: 380px) {
@@ -648,7 +871,9 @@ $totalDisplayed = count($items);
                 padding: 14px;
             }
         }
+
     </style>
+
 </head>
 
 <body>
@@ -656,9 +881,12 @@ $totalDisplayed = count($items);
 <div class="container">
 
     <header class="header">
+
         <div>
             <p class="eyebrow">BIDORA / ADMINISTRATION</p>
+
             <h1>Manage Items</h1>
+
             <p class="subtitle">
                 Review, monitor, and manage all auction listings.
             </p>
@@ -667,24 +895,42 @@ $totalDisplayed = count($items);
         <a href="dashboard.php" class="back-button">
             ← Back to Dashboard
         </a>
+
     </header>
 
+
+    <!-- SUMMARY -->
+
     <section class="summary">
-        <p class="summary-label">Total Listings Displayed</p>
+
+        <p class="summary-label">
+            Total Listings Displayed
+        </p>
+
         <h2><?php echo $totalDisplayed; ?></h2>
+
     </section>
 
+
+    <!-- FEEDBACK MESSAGE -->
+
     <?php if ($message !== ""): ?>
-        <div class="message <?php echo escape($messageType); ?>">
+
+        <div class="message <?php echo $messageType === "success" ? "success" : "error"; ?>">
             <?php echo escape($message); ?>
         </div>
+
     <?php endif; ?>
+
+
+    <!-- FILTERS -->
 
     <div class="section-heading">
         <h2>Auction Listings</h2>
     </div>
 
     <nav class="filters">
+
         <a href="manage_items.php"
            class="<?php echo $filter === "all" ? "active" : ""; ?>">
             All Listings
@@ -704,7 +950,11 @@ $totalDisplayed = count($items);
            class="<?php echo $filter === "cancelled" ? "active" : ""; ?>">
             Cancelled
         </a>
+
     </nav>
+
+
+    <!-- AUCTION ITEMS -->
 
     <?php if (count($items) > 0): ?>
 
@@ -740,13 +990,19 @@ $totalDisplayed = count($items);
 
                     <?php endif; ?>
 
+
                     <div class="item-content">
 
-                        <h3><?php echo escape($item["item_name"]); ?></h3>
+                        <h3>
+                            <?php echo escape($item["item_name"]); ?>
+                        </h3>
 
                         <p class="description">
                             <?php echo escape($item["description"]); ?>
                         </p>
+
+
+                        <!-- ITEM DETAILS -->
 
                         <div class="details">
 
@@ -767,6 +1023,7 @@ $totalDisplayed = count($items);
 
                             <p>
                                 <strong>Starting Price:</strong>
+
                                 <span class="price">
                                     ₱<?php echo number_format((float)$item["starting_price"], 2); ?>
                                 </span>
@@ -774,6 +1031,7 @@ $totalDisplayed = count($items);
 
                             <p>
                                 <strong>Current Price:</strong>
+
                                 <span class="price">
                                     ₱<?php echo number_format((float)$item["current_price"], 2); ?>
                                 </span>
@@ -796,6 +1054,9 @@ $totalDisplayed = count($items);
 
                         </div>
 
+
+                        <!-- LISTING STATUS -->
+
                         <?php
                         $statusClass = "active-status";
 
@@ -810,12 +1071,14 @@ $totalDisplayed = count($items);
                             <?php echo escape($item["status"]); ?>
                         </span>
 
+
+                        <!-- CANCEL AUCTION -->
+
                         <?php if ($item["status"] === "active"): ?>
 
                             <form
                                 method="POST"
-                                class="cancel-form"
-                                onsubmit="return confirm('Are you sure you want to cancel this auction listing?');"
+                                class="cancel-form auction-cancel-form"
                             >
 
                                 <input
@@ -836,7 +1099,10 @@ $totalDisplayed = count($items);
                                     value="cancel"
                                 >
 
-                                <button type="submit" class="cancel-button">
+                                <button
+                                    type="button"
+                                    class="cancel-button open-cancel-modal"
+                                >
                                     Cancel Auction
                                 </button>
 
@@ -861,20 +1127,185 @@ $totalDisplayed = count($items);
     <?php else: ?>
 
         <div class="empty">
+
             <div class="empty-icon">◇</div>
+
             <h3>No Listings Found</h3>
+
             <p>
                 There are no auction listings available under this filter.
             </p>
+
         </div>
 
     <?php endif; ?>
 
+
+    <!-- FOOTER -->
+
     <footer class="footer">
-        © <?php echo date("Y"); ?> <span>BIDORA</span> · ADMINISTRATION PANEL
+        © <?php echo date("Y"); ?>
+        <span>BIDORA</span>
+        · ADMINISTRATION PANEL
     </footer>
 
 </div>
+
+
+<!-- CANCEL AUCTION CONFIRMATION MODAL -->
+
+<div
+    class="modal-overlay"
+    id="cancelModal"
+    aria-hidden="true"
+>
+
+    <div
+        class="confirm-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="cancelModalTitle"
+    >
+
+        <div class="modal-icon">
+            !
+        </div>
+
+        <h2 id="cancelModalTitle">
+            Cancel Auction?
+        </h2>
+
+        <p>
+            Are you sure you want to cancel this auction listing?
+            This action will change the listing status to Cancelled.
+        </p>
+
+        <div class="modal-actions">
+
+            <button
+                type="button"
+                class="cancel-modal-button"
+                id="goBackButton"
+            >
+                Go Back
+            </button>
+
+            <button
+                type="button"
+                class="confirm-cancel-button"
+                id="confirmCancelButton"
+            >
+                Yes, Cancel Auction
+            </button>
+
+        </div>
+
+    </div>
+
+</div>
+
+
+<script>
+
+    const cancelModal = document.getElementById("cancelModal");
+
+    const goBackButton = document.getElementById("goBackButton");
+
+    const confirmCancelButton =
+        document.getElementById("confirmCancelButton");
+
+    let selectedCancelForm = null;
+
+
+    // Open the modal when an administrator clicks Cancel Auction.
+    document.querySelectorAll(".open-cancel-modal").forEach(function(button) {
+
+        button.addEventListener("click", function() {
+
+            selectedCancelForm = button.closest("form");
+
+            if (!selectedCancelForm) {
+                return;
+            }
+
+            cancelModal.classList.add("show");
+
+            cancelModal.setAttribute("aria-hidden", "false");
+
+            goBackButton.focus();
+
+        });
+
+    });
+
+
+    // Close the modal without cancelling the listing.
+    function closeCancelModal() {
+
+        cancelModal.classList.remove("show");
+
+        cancelModal.setAttribute("aria-hidden", "true");
+
+        selectedCancelForm = null;
+
+        confirmCancelButton.disabled = false;
+
+        confirmCancelButton.textContent = "Yes, Cancel Auction";
+
+    }
+
+
+    // Go Back button.
+    goBackButton.addEventListener("click", function() {
+
+        closeCancelModal();
+
+    });
+
+
+    // Confirm cancellation.
+    confirmCancelButton.addEventListener("click", function() {
+
+        if (!selectedCancelForm) {
+            return;
+        }
+
+        confirmCancelButton.disabled = true;
+
+        confirmCancelButton.textContent = "Cancelling...";
+
+        selectedCancelForm.submit();
+
+    });
+
+
+    // Clicking outside the modal closes it.
+    cancelModal.addEventListener("click", function(event) {
+
+        if (event.target === cancelModal) {
+
+            closeCancelModal();
+
+        }
+
+    });
+
+
+    // Escape key closes the modal.
+    document.addEventListener("keydown", function(event) {
+
+        if (
+            event.key === "Escape" &&
+            cancelModal.classList.contains("show")
+        ) {
+
+            closeCancelModal();
+
+        }
+
+    });
+
+</script>
 
 </body>
 </html>

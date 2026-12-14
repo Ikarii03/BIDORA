@@ -2,6 +2,8 @@
 <?php
 session_start();
 
+require_once "config/db.php";
+
 $loggedIn = isset($_SESSION["user_id"]);
 $role = $_SESSION["role"] ?? "";
 $fullName = $_SESSION["full_name"] ?? "";
@@ -15,8 +17,18 @@ if ($loggedIn) {
         $dashboardLink = "user/seller_dashboard.php";
     } elseif ($role === "bidder") {
         $dashboardLink = "user/bidder_dashboard.php";
+    } else {
+        $loggedIn = false;
+        $role = "";
     }
 }
+
+// CSRF token for homepage logout confirmation.
+if ($loggedIn && empty($_SESSION["csrf_token"])) {
+    $_SESSION["csrf_token"] = bin2hex(random_bytes(32));
+}
+
+$csrfToken = $_SESSION["csrf_token"] ?? "";
 ?>
 
 <!DOCTYPE html>
@@ -126,6 +138,21 @@ if ($loggedIn) {
         .nav-links .nav-button:hover {
             background: var(--light-gold);
             color: #183321;
+        }
+
+        .logout-link {
+            border: none;
+            background: transparent;
+            color: #F2F5EF;
+            font-size: 14px;
+            font-weight: 600;
+            cursor: pointer;
+            padding: 10px 3px;
+            min-height: 44px;
+        }
+
+        .logout-link:hover {
+            color: var(--gold);
         }
 
         /* HERO SECTION */
@@ -639,9 +666,112 @@ if ($loggedIn) {
             line-height: 1.8;
         }
 
-        a:focus-visible {
+        a:focus-visible,
+        button:focus-visible {
             outline: 3px solid var(--gold);
             outline-offset: 4px;
+        }
+
+        /* LOGOUT MODAL */
+
+        .modal-overlay {
+            display: none;
+            position: fixed;
+            inset: 0;
+            background: rgba(0, 0, 0, 0.58);
+            z-index: 9999;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+        }
+
+        .modal-overlay.show {
+            display: flex;
+        }
+
+        .modal-box {
+            width: 100%;
+            max-width: 390px;
+            background: #FFFFFF;
+            border-radius: 15px;
+            padding: 30px 25px;
+            text-align: center;
+            border: 1px solid var(--gold);
+            box-shadow: 0 15px 45px rgba(0, 0, 0, 0.25);
+            animation: modalAppear 0.2s ease;
+        }
+
+        @keyframes modalAppear {
+            from {
+                opacity: 0;
+                transform: translateY(12px) scale(0.97);
+            }
+            to {
+                opacity: 1;
+                transform: translateY(0) scale(1);
+            }
+        }
+
+        .modal-icon {
+            width: 65px;
+            height: 65px;
+            margin: 0 auto 17px;
+            border-radius: 50%;
+            background: #F7F1DF;
+            color: var(--emerald);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 29px;
+        }
+
+        .modal-box h2 {
+            color: var(--emerald);
+            font-family: Georgia, serif;
+            font-size: 24px;
+            margin-bottom: 10px;
+        }
+
+        .modal-box p {
+            color: var(--muted);
+            font-size: 14px;
+            line-height: 1.7;
+            margin-bottom: 23px;
+        }
+
+        .modal-actions {
+            display: flex;
+            gap: 10px;
+        }
+
+        .modal-actions button {
+            flex: 1;
+            min-height: 44px;
+            border-radius: 8px;
+            font-size: 13px;
+            font-weight: bold;
+            cursor: pointer;
+            transition: 0.2s;
+        }
+
+        .stay-button {
+            background: #FFFFFF;
+            border: 1px solid var(--border);
+            color: var(--green);
+        }
+
+        .stay-button:hover {
+            background: #F2F6F0;
+        }
+
+        .confirm-logout-button {
+            background: var(--emerald);
+            border: 1px solid var(--emerald);
+            color: #FFFFFF;
+        }
+
+        .confirm-logout-button:hover {
+            background: var(--dark-green);
         }
 
         /* TABLETS */
@@ -752,6 +882,10 @@ if ($loggedIn) {
 
             .nav-links .nav-button {
                 padding: 10px 15px;
+            }
+
+            .logout-link {
+                font-size: 13px;
             }
 
             .hero {
@@ -889,6 +1023,10 @@ if ($loggedIn) {
             footer {
                 padding: 30px 18px 18px;
             }
+
+            .modal-box {
+                padding: 25px 20px;
+            }
         }
 
         /* SMALL ANDROID PHONES */
@@ -944,6 +1082,10 @@ if ($loggedIn) {
             .footer-links {
                 gap: 8px 12px;
             }
+
+            .modal-actions {
+                flex-direction: column;
+            }
         }
 
         @media (prefers-reduced-motion: reduce) {
@@ -980,12 +1122,18 @@ if ($loggedIn) {
 
         <?php if ($loggedIn): ?>
 
-            <a href="<?php echo htmlspecialchars($dashboardLink, ENT_QUOTES, "UTF-8"); ?>"
+            <a href="<?= htmlspecialchars($dashboardLink, ENT_QUOTES, "UTF-8") ?>"
                class="nav-button">
                 My Dashboard
             </a>
 
-            <a href="auth/logout.php">Logout</a>
+            <button
+                type="button"
+                class="logout-link"
+                id="openLogoutModal"
+            >
+                Logout
+            </button>
 
         <?php else: ?>
 
@@ -1030,7 +1178,7 @@ if ($loggedIn) {
 
             <?php elseif ($loggedIn): ?>
 
-                <a href="<?php echo htmlspecialchars($dashboardLink, ENT_QUOTES, "UTF-8"); ?>"
+                <a href="<?= htmlspecialchars($dashboardLink, ENT_QUOTES, "UTF-8") ?>"
                    class="button primary">
                     Go to Dashboard →
                 </a>
@@ -1050,8 +1198,6 @@ if ($loggedIn) {
         </div>
 
     </div>
-
-    <!-- PREMIUM AUCTION VISUAL -->
 
     <div class="hero-visual">
 
@@ -1137,55 +1283,39 @@ if ($loggedIn) {
     <div class="features">
 
         <div class="feature-card">
-
             <div class="feature-icon">🔨</div>
-
             <h3>Easy Bidding</h3>
-
             <p>
                 Browse available auction listings and place
                 competitive bids on items you want.
             </p>
-
         </div>
 
         <div class="feature-card">
-
             <div class="feature-icon">📦</div>
-
             <h3>Sell Your Items</h3>
-
             <p>
                 Create your own auction listings, upload item
                 images, and set starting prices and deadlines.
             </p>
-
         </div>
 
         <div class="feature-card">
-
             <div class="feature-icon">🏆</div>
-
             <h3>Track Results</h3>
-
             <p>
                 Monitor your bidding activities and review
                 the results after an auction ends.
             </p>
-
         </div>
 
         <div class="feature-card">
-
             <div class="feature-icon">🛡️</div>
-
             <h3>Account Management</h3>
-
             <p>
                 Separate access for administrators, sellers,
                 and bidders helps organize platform activities.
             </p>
-
         </div>
 
     </div>
@@ -1212,55 +1342,39 @@ if ($loggedIn) {
     <div class="steps">
 
         <div class="step-card">
-
             <div class="step-number">01</div>
-
             <h3>Create an Account</h3>
-
             <p>
-                Register as a Seller or Bidder to access
-                the features of the platform.
+                Register as a Bidder. You can apply to become
+                a Seller later through your account.
             </p>
-
         </div>
 
         <div class="step-card">
-
             <div class="step-number">02</div>
-
             <h3>Explore Listings</h3>
-
             <p>
                 Browse available items and review their
                 descriptions, prices, and deadlines.
             </p>
-
         </div>
 
         <div class="step-card">
-
             <div class="step-number">03</div>
-
             <h3>Place Your Bid</h3>
-
             <p>
                 Submit a bid higher than the current price
                 and monitor the auction activity.
             </p>
-
         </div>
 
         <div class="step-card">
-
             <div class="step-number">04</div>
-
             <h3>Check the Results</h3>
-
             <p>
                 Once the auction ends, review the final
                 result and find out whether you won.
             </p>
-
         </div>
 
     </div>
@@ -1290,7 +1404,7 @@ if ($loggedIn) {
 
     <?php else: ?>
 
-        <a href="<?php echo htmlspecialchars($dashboardLink, ENT_QUOTES, "UTF-8"); ?>"
+        <a href="<?= htmlspecialchars($dashboardLink, ENT_QUOTES, "UTF-8") ?>"
            class="button primary">
             Open My Dashboard →
         </a>
@@ -1322,7 +1436,7 @@ if ($loggedIn) {
     <div class="footer-bottom">
 
         <p>
-            © <?php echo date("Y"); ?> BIDORA. All Rights Reserved.
+            © <?= date("Y") ?> BIDORA. All Rights Reserved.
         </p>
 
         <p>Online Auction and Bidding System</p>
@@ -1330,6 +1444,99 @@ if ($loggedIn) {
     </div>
 
 </footer>
+
+<!-- LOGOUT CONFIRMATION MODAL -->
+
+<?php if ($loggedIn): ?>
+
+<div class="modal-overlay" id="logoutModal">
+
+    <div class="modal-box" role="dialog" aria-modal="true"
+         aria-labelledby="logoutTitle">
+
+        <div class="modal-icon">↪</div>
+
+        <h2 id="logoutTitle">Confirm Logout</h2>
+
+        <p>
+            Are you sure you want to log out of your BIDORA account?
+        </p>
+
+        <div class="modal-actions">
+
+            <button
+                type="button"
+                class="stay-button"
+                id="stayLoggedIn"
+            >
+                Stay Logged In
+            </button>
+
+            <form method="POST" action="auth/logout.php"
+                  style="flex:1;">
+
+                <input
+                    type="hidden"
+                    name="csrf_token"
+                    value="<?= htmlspecialchars($csrfToken, ENT_QUOTES, "UTF-8") ?>"
+                >
+
+                <button
+                    type="submit"
+                    class="confirm-logout-button"
+                    style="width:100%;"
+                >
+                    Yes, Logout
+                </button>
+
+            </form>
+
+        </div>
+
+    </div>
+
+</div>
+
+<script>
+const logoutModal = document.getElementById("logoutModal");
+const openLogoutButton = document.getElementById("openLogoutModal");
+const stayLoggedInButton = document.getElementById("stayLoggedIn");
+
+if (openLogoutButton && logoutModal) {
+    openLogoutButton.addEventListener("click", function () {
+        logoutModal.classList.add("show");
+        stayLoggedInButton.focus();
+    });
+}
+
+if (stayLoggedInButton && logoutModal) {
+    stayLoggedInButton.addEventListener("click", function () {
+        logoutModal.classList.remove("show");
+        openLogoutButton.focus();
+    });
+}
+
+// Close the modal when clicking outside its box.
+if (logoutModal) {
+    logoutModal.addEventListener("click", function (event) {
+        if (event.target === logoutModal) {
+            logoutModal.classList.remove("show");
+            openLogoutButton.focus();
+        }
+    });
+}
+
+// Close modal with Escape key.
+document.addEventListener("keydown", function (event) {
+    if (event.key === "Escape" && logoutModal &&
+        logoutModal.classList.contains("show")) {
+        logoutModal.classList.remove("show");
+        openLogoutButton.focus();
+    }
+});
+</script>
+
+<?php endif; ?>
 
 </body>
 </html>

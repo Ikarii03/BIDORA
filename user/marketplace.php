@@ -4,7 +4,11 @@ session_start();
 
 require_once "../config/db.php";
 
-if (!isset($_SESSION["user_id"]) || $_SESSION["role"] !== "bidder") {
+// Allow Buyers and approved Sellers using Buyer Mode
+if (
+    !isset($_SESSION["user_id"]) ||
+    !in_array($_SESSION["role"] ?? "", ["bidder", "seller"], true)
+) {
     header("Location: ../auth/login.php");
     exit;
 }
@@ -13,18 +17,50 @@ require_once "../config/auction.php";
 
 finalizeExpiredAuctions($pdo);
 
+$userId = (int) $_SESSION["user_id"];
+
+// Get active auctions and identify the buyer's preferred categories.
+// Preferred-category auctions appear first, but all other auctions remain visible.
 $sql = "SELECT
             items.*,
-            users.full_name AS seller_name
+            users.full_name AS seller_name,
+            categories.category_name,
+            CASE
+                WHEN EXISTS (
+                    SELECT 1
+                    FROM user_category_preferences ucp
+                    WHERE ucp.user_id = :user_id
+                    AND ucp.category_id = items.category_id
+                )
+                THEN 1
+                ELSE 0
+            END AS is_preferred
         FROM items
-        INNER JOIN users ON items.seller_id = users.user_id
+        INNER JOIN users
+            ON items.seller_id = users.user_id
+        LEFT JOIN categories
+            ON items.category_id = categories.category_id
         WHERE items.status = 'active'
         AND items.end_date > NOW()
-        ORDER BY items.created_at DESC";
+        ORDER BY
+            is_preferred DESC,
+            items.created_at DESC";
 
 $stmt = $pdo->prepare($sql);
-$stmt->execute();
+$stmt->execute([
+    ":user_id" => $userId
+]);
+
 $items = $stmt->fetchAll();
+
+// Count auctions from the buyer's preferred categories.
+$preferredCount = 0;
+
+foreach ($items as $item) {
+    if ((int) $item["is_preferred"] === 1) {
+        $preferredCount++;
+    }
+}
 
 function e($value) {
     return htmlspecialchars((string)$value, ENT_QUOTES, "UTF-8");
@@ -202,6 +238,39 @@ function e($value) {
             border-radius: 20px;
         }
 
+        /* PREFERENCE INFORMATION */
+
+        .preference-notice {
+            background: #f0f5ef;
+            border: 1px solid #dce8dc;
+            border-left: 4px solid var(--emerald);
+            border-radius: 9px;
+            padding: 16px 19px;
+            margin-bottom: 28px;
+            display: flex;
+            align-items: center;
+            gap: 13px;
+        }
+
+        .preference-notice-icon {
+            color: var(--emerald);
+            font-size: 22px;
+            flex-shrink: 0;
+        }
+
+        .preference-notice strong {
+            display: block;
+            color: var(--dark-green);
+            font-size: 13px;
+            margin-bottom: 4px;
+        }
+
+        .preference-notice p {
+            color: #68796d;
+            font-size: 12px;
+            line-height: 1.6;
+        }
+
         /* ITEMS GRID */
 
         .items-grid {
@@ -272,11 +341,36 @@ function e($value) {
             text-transform: uppercase;
         }
 
+        .preferred-label {
+            position: absolute;
+            top: 14px;
+            right: 14px;
+            background: var(--gold-light);
+            color: var(--dark-green);
+            padding: 7px 11px;
+            border-radius: 20px;
+            font-size: 10px;
+            font-weight: 800;
+            letter-spacing: 0.5px;
+        }
+
         /* ITEM INFORMATION */
 
         .item-info {
             padding: 21px;
             flex: 1;
+        }
+
+        .category-label {
+            display: inline-block;
+            background: #f0f5ef;
+            color: var(--emerald);
+            padding: 6px 10px;
+            border-radius: 5px;
+            font-size: 10px;
+            font-weight: 800;
+            letter-spacing: 0.5px;
+            margin-bottom: 12px;
         }
 
         .item-info h2 {
@@ -533,6 +627,11 @@ function e($value) {
             .empty-message {
                 padding: 35px 20px;
             }
+
+            .preference-notice {
+                align-items: flex-start;
+                padding: 14px;
+            }
         }
 
         /* SMALL PHONES */
@@ -586,6 +685,7 @@ function e($value) {
     <nav class="header-links">
         <a href="bidder_dashboard.php">Dashboard</a>
         <a href="my_bids.php">My Bids</a>
+        <a href="settings.php">Settings</a>
         <a href="../auth/logout.php">Logout</a>
     </nav>
 
@@ -593,7 +693,9 @@ function e($value) {
 
 <section class="hero">
     <div class="hero-label">The BIDORA Collection</div>
+
     <h1>Discover. Bid. Own.</h1>
+
     <p>
         Explore exceptional listings, discover unique finds,
         and compete in exciting auctions. Your next great find awaits.
@@ -602,7 +704,21 @@ function e($value) {
 
 <div class="container">
 
+    <div class="preference-notice">
+        <div class="preference-notice-icon">✦</div>
+
+        <div>
+            <strong>Your Marketplace, Your Interests</strong>
+
+            <p>
+                Auctions from your preferred categories are shown first.
+                You can still explore every other available category below.
+            </p>
+        </div>
+    </div>
+
     <div class="section-heading">
+
         <h2>Available Auctions</h2>
 
         <span class="auction-count">
@@ -610,9 +726,22 @@ function e($value) {
             <?php echo count($items) === 1 ? "Auction" : "Auctions"; ?>
             Available
         </span>
+
     </div>
 
     <?php if (count($items) > 0): ?>
+
+        <?php if ($preferredCount > 0): ?>
+            <p style="
+                color: #849087;
+                font-size: 12px;
+                margin-bottom: 17px;
+            ">
+                Showing <?php echo $preferredCount; ?>
+                auction<?php echo $preferredCount === 1 ? "" : "s"; ?>
+                from your preferred categories first.
+            </p>
+        <?php endif; ?>
 
         <div class="items-grid">
 
@@ -638,13 +767,33 @@ function e($value) {
 
                         <?php endif; ?>
 
-                        <span class="auction-label">Live Auction</span>
+                        <span class="auction-label">
+                            Live Auction
+                        </span>
+
+                        <?php if ((int)$item["is_preferred"] === 1): ?>
+
+                            <span class="preferred-label">
+                                For You
+                            </span>
+
+                        <?php endif; ?>
 
                     </div>
 
                     <div class="item-info">
 
-                        <h2><?php echo e($item["item_name"]); ?></h2>
+                        <span class="category-label">
+                            <?php
+                                echo e(
+                                    $item["category_name"] ?? "Uncategorized"
+                                );
+                            ?>
+                        </span>
+
+                        <h2>
+                            <?php echo e($item["item_name"]); ?>
+                        </h2>
 
                         <p>
                             <strong>Seller:</strong>
@@ -663,13 +812,21 @@ function e($value) {
 
                         <p class="deadline">
                             <strong>Auction Ends:</strong><br>
-                            <?php echo e(date("M d, Y h:i A", strtotime($item["end_date"]))); ?>
+
+                            <?php
+                                echo e(
+                                    date(
+                                        "M d, Y h:i A",
+                                        strtotime($item["end_date"])
+                                    )
+                                );
+                            ?>
                         </p>
 
                     </div>
 
                     <a
-                        href="item_details.php?item_id=<?php echo (int)$item['item_id']; ?>"
+                        href="item_details.php?item_id=<?php echo (int)$item["item_id"]; ?>"
                         class="view-button"
                     >
                         View Item &amp; Bid →
@@ -684,6 +841,7 @@ function e($value) {
     <?php else: ?>
 
         <div class="empty-message">
+
             <div class="empty-icon">◇</div>
 
             <h2>No Active Auctions</h2>
@@ -692,6 +850,7 @@ function e($value) {
                 There are currently no available auction items.
                 Please check again later for new listings.
             </p>
+
         </div>
 
     <?php endif; ?>

@@ -4,7 +4,11 @@ session_start();
 
 require_once "../config/db.php";
 
-if (!isset($_SESSION["user_id"]) || $_SESSION["role"] !== "bidder") {
+// Allow Buyers and approved Sellers using Buyer Mode
+if (
+    !isset($_SESSION["user_id"]) ||
+    !in_array($_SESSION["role"] ?? "", ["bidder", "seller"], true)
+) {
     header("Location: ../auth/login.php");
     exit;
 }
@@ -559,7 +563,10 @@ $myBids = $stmt->fetchAll();
         <?php foreach ($myBids as $bid): ?>
 
             <?php
-                $isEnded = $bid["status"] !== "active"
+                $isCancelled = $bid["status"] === "cancelled";
+
+                $isEnded = $isCancelled
+                    || $bid["status"] !== "active"
                     || strtotime($bid["end_date"]) <= time();
 
                 $isWinning = !$isEnded
@@ -608,7 +615,13 @@ $myBids = $stmt->fetchAll();
                         <?php echo e(date("M d, Y h:i A", strtotime($bid["end_date"]))); ?>
                     </p>
 
-                    <?php if (!$isEnded && $isWinning): ?>
+                    <?php if ($isCancelled): ?>
+
+                        <span class="status ended">
+                            Auction Cancelled
+                        </span>
+
+                    <?php elseif (!$isEnded && $isWinning): ?>
 
                         <span class="status winning">
                             Currently Winning

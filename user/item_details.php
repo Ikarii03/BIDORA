@@ -20,6 +20,28 @@ function e($value) {
     return htmlspecialchars((string)$value, ENT_QUOTES, "UTF-8");
 }
 
+// Convert a valid monetary amount into integer cents.
+function moneyToCents($value) {
+    if (!is_string($value)) {
+        return false;
+    }
+
+    $value = trim($value);
+
+    if (!preg_match('/^\d{1,10}(?:\.\d{1,2})?$/', $value)) {
+        return false;
+    }
+
+    $parts = explode(".", $value, 2);
+
+    $whole = (int)$parts[0];
+    $decimal = isset($parts[1])
+        ? (int)str_pad($parts[1], 2, "0")
+        : 0;
+
+    return ($whole * 100) + $decimal;
+}
+
 // Validate item ID.
 if (
     !isset($_GET["item_id"]) ||
@@ -64,125 +86,126 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
     } else {
 
         $bidAmount = $_POST["bid_amount"] ?? "";
+        $bidCents = moneyToCents($bidAmount);
 
-        if (!is_string($bidAmount)) {
-            $message = "Please enter a valid bid amount.";
+        if ($bidCents === false || $bidCents <= 0) {
+            $message = "Please enter a valid bid amount with up to two decimal places.";
 
         } else {
 
-            $bidAmount = trim($bidAmount);
+            try {
+                $pdo->beginTransaction();
 
-            if (
-                !preg_match('/^\d+(\.\d{1,2})?$/', $bidAmount) ||
-                !is_finite((float)$bidAmount) ||
-                (float)$bidAmount <= 0
-            ) {
-                $message = "Please enter a valid bid amount.";
+                // Lock the auction item while processing the bid.
+                $lockStmt = $pdo->prepare(
+                    "SELECT item_id, seller_id, current_price, status,
+                            (end_date > NOW()) AS is_open
+                     FROM items
+                     WHERE item_id = :item_id
+                     FOR UPDATE"
+                );
 
-            } else {
+                $lockStmt->execute([
+                    ":item_id" => $item_id
+                ]);
 
-                try {
-                    $pdo->beginTransaction();
+                $lockedItem = $lockStmt->fetch(PDO::FETCH_ASSOC);
 
-                    // Lock the auction item while processing the bid.
-                    $lockStmt = $pdo->prepare(
-                        "SELECT item_id, seller_id, current_price, status,
-                                (end_date > NOW()) AS is_open
-                         FROM items
-                         WHERE item_id = :item_id
-                         FOR UPDATE"
-                    );
-
-                    $lockStmt->execute([
-                        ":item_id" => $item_id
-                    ]);
-
-                    $lockedItem = $lockStmt->fetch();
-
-                    if (!$lockedItem) {
-                        throw new Exception("Auction item not found.");
-                    }
-
-                    if ((int)$lockedItem["seller_id"] === $bidder_id) {
-                        throw new Exception("You cannot bid on your own item.");
-                    }
-
-                    if (
-                        $lockedItem["status"] !== "active" ||
-                        (int)$lockedItem["is_open"] !== 1
-                    ) {
-                        throw new Exception(
-                            "This auction has already ended or is unavailable."
-                        );
-                    }
-
-                    if (
-                        (float)$bidAmount <=
-                        (float)$lockedItem["current_price"]
-                    ) {
-                        throw new Exception(
-                            "Your bid must be higher than the current price of ₱" .
-                            number_format(
-                                (float)$lockedItem["current_price"],
-                                2
-                            ) . "."
-                        );
-                    }
-
-                    // Save the new bid.
-                    $insertStmt = $pdo->prepare(
-                        "INSERT INTO bids
-                            (item_id, bidder_id, bid_amount, bid_time)
-                         VALUES
-                            (:item_id, :bidder_id, :bid_amount, NOW())"
-                    );
-
-                    $insertStmt->execute([
-                        ":item_id" => $item_id,
-                        ":bidder_id" => $bidder_id,
-                        ":bid_amount" => $bidAmount
-                    ]);
-
-                    // Update the current highest bid.
-                    $updateStmt = $pdo->prepare(
-                        "UPDATE items
-                         SET current_price = :current_price,
-                             highest_bidder_id = :bidder_id
-                         WHERE item_id = :item_id"
-                    );
-
-                    $updateStmt->execute([
-                        ":current_price" => $bidAmount,
-                        ":bidder_id" => $bidder_id,
-                        ":item_id" => $item_id
-                    ]);
-
-                    $pdo->commit();
-
-                    header(
-                        "Location: item_details.php?item_id=" .
-                        $item_id . "&bid=success"
-                    );
-                    exit;
-
-                } catch (PDOException $e) {
-
-                    if ($pdo->inTransaction()) {
-                        $pdo->rollBack();
-                    }
-
-                    error_log("BIDORA bid database error: " . $e->getMessage());
-
-                    $message = "Unable to submit your bid. Please try again.";
-
-                } catch (Exception $e) {
-
-                    if ($pdo->inTransaction()) {
-                        $pdo->rollBack();
-                    }
-
-                    $message = $e->getMessage();
+                if (!$lockedItem) {
+                    throw new Exception("Auction item not found.");
                 }
+
+                if ((int)$lockedItem["seller_id"] === $bidder_id) {
+                    throw new Exception("You cannot bid on your own item.");
+                }
+
+                if (
+                    $lockedItem["status"] !== "active" ||
+                    (int)$lockedItem["is_open"] !== 1
+                ) {
+                    throw new Exception(
+                        "This auction has already ended or is unavailable."
+                    );
+                }
+
+                $currentPriceCents = moneyToCents(
+                    (string)$lockedItem["current_price"]
+                );
+
+                if (
+                    $currentPriceCents === false ||
+                    $bidCents <= $currentPriceCents
+                ) {
+                    throw new Exception(
+                        "Your bid must be higher than the current price of ₱" .
+                        number_format((float)$lockedItem["current_price"], 2) .
+                        "."
+                    );
+                }
+
+                // Format the amount for database storage.
+                $storedBidAmount = number_format(
+                    $bidCents / 100,
+                    2,
+                    ".",
+                    ""
+                );
+
+                // Save the new bid.
+                $insertStmt = $pdo->prepare(
+                    "INSERT INTO bids
+                        (item_id, bidder_id, bid_amount, bid_time)
+                     VALUES
+                        (:item_id, :bidder_id, :bid_amount, NOW())"
+                );
+
+                $insertStmt->execute([
+                    ":item_id" => $item_id,
+                    ":bidder_id" => $bidder_id,
+                    ":bid_amount" => $storedBidAmount
+                ]);
+
+                // Update the current highest bid.
+                $updateStmt = $pdo->prepare(
+                    "UPDATE items
+                     SET current_price = :current_price,
+                         highest_bidder_id = :bidder_id
+                     WHERE item_id = :item_id"
+                );
+
+                $updateStmt->execute([
+                    ":current_price" => $storedBidAmount,
+                    ":bidder_id" => $bidder_id,
+                    ":item_id" => $item_id
+                ]);
+
+                $pdo->commit();
+
+                header(
+                    "Location: item_details.php?item_id=" .
+                    $item_id . "&bid=success"
+                );
+                exit;
+
+            } catch (PDOException $ex) {
+
+                if ($pdo->inTransaction()) {
+                    $pdo->rollBack();
+                }
+
+                error_log(
+                    "BIDORA bid database error: " . $ex->getMessage()
+                );
+
+                $message = "Unable to submit your bid. Please try again.";
+
+            } catch (Exception $ex) {
+
+                if ($pdo->inTransaction()) {
+                    $pdo->rollBack();
+                }
+
+                $message = $ex->getMessage();
             }
         }
     }
@@ -201,7 +224,7 @@ $itemStmt->execute([
     ":item_id" => $item_id
 ]);
 
-$item = $itemStmt->fetch();
+$item = $itemStmt->fetch(PDO::FETCH_ASSOC);
 
 if (!$item) {
     die("Auction item not found.");
@@ -221,11 +244,24 @@ $historyStmt->execute([
     ":item_id" => $item_id
 ]);
 
-$bidHistory = $historyStmt->fetchAll();
+$bidHistory = $historyStmt->fetchAll(PDO::FETCH_ASSOC);
 
 // Check whether the current bidder can participate.
 $canBid = (int)$item["is_open"] === 1
     && (int)$item["seller_id"] !== $bidder_id;
+
+$currentPriceCents = moneyToCents((string)$item["current_price"]);
+
+if ($currentPriceCents === false) {
+    $currentPriceCents = 0;
+}
+
+$minimumBid = number_format(
+    ($currentPriceCents + 1) / 100,
+    2,
+    ".",
+    ""
+);
 ?>
 
 <!DOCTYPE html>
@@ -251,15 +287,6 @@ $canBid = (int)$item["is_open"] === 1
             scroll-behavior: smooth;
         }
 
-        body {
-            margin: 0;
-            min-height: 100vh;
-            font-family: 'DM Sans', Arial, sans-serif;
-            background: #f7f8f3;
-            color: #193c30;
-            overflow-x: hidden;
-        }
-
         :root {
             --emerald: #123f32;
             --emerald-dark: #0b2e25;
@@ -271,7 +298,14 @@ $canBid = (int)$item["is_open"] === 1
             --border: #e4e9e1;
         }
 
-        /* HEADER */
+        body {
+            margin: 0;
+            min-height: 100vh;
+            font-family: 'DM Sans', Arial, sans-serif;
+            background: #f7f8f3;
+            color: #193c30;
+            overflow-x: hidden;
+        }
 
         header {
             width: 100%;
@@ -313,8 +347,6 @@ $canBid = (int)$item["is_open"] === 1
             color: var(--gold-light);
         }
 
-        /* MAIN CONTAINER */
-
         .container {
             width: 88%;
             max-width: 1100px;
@@ -345,8 +377,6 @@ $canBid = (int)$item["is_open"] === 1
             line-height: 1.7;
             margin: 0;
         }
-
-        /* ITEM CARD */
 
         .item-box {
             background: var(--ivory);
@@ -411,8 +441,6 @@ $canBid = (int)$item["is_open"] === 1
             margin-bottom: 25px;
         }
 
-        /* ITEM DETAILS */
-
         .details {
             display: grid;
             grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -462,8 +490,6 @@ $canBid = (int)$item["is_open"] === 1
             color: #9b4d3e;
         }
 
-        /* CURRENT PRICE */
-
         .current-price-box {
             margin-top: 25px;
             padding: 25px;
@@ -504,8 +530,6 @@ $canBid = (int)$item["is_open"] === 1
             position: relative;
             z-index: 1;
         }
-
-        /* BID FORM */
 
         .bid-form {
             margin-top: 28px;
@@ -579,7 +603,11 @@ $canBid = (int)$item["is_open"] === 1
             box-shadow: 0 7px 18px rgba(18, 63, 50, 0.16);
         }
 
-        /* MESSAGES */
+        button:disabled {
+            opacity: 0.65;
+            cursor: not-allowed;
+            transform: none;
+        }
 
         .message {
             padding: 16px 19px;
@@ -602,8 +630,6 @@ $canBid = (int)$item["is_open"] === 1
             border: 1px solid #f0d0c9;
         }
 
-        /* UNAVAILABLE MESSAGE */
-
         .unavailable {
             margin-top: 25px;
             padding: 18px;
@@ -614,8 +640,6 @@ $canBid = (int)$item["is_open"] === 1
             font-size: 14px;
             line-height: 1.7;
         }
-
-        /* BIDDING HISTORY */
 
         .history {
             margin-top: 42px;
@@ -670,8 +694,6 @@ $canBid = (int)$item["is_open"] === 1
             text-align: center;
         }
 
-        /* BACK LINK */
-
         .back-link {
             display: inline-flex;
             align-items: center;
@@ -690,8 +712,6 @@ $canBid = (int)$item["is_open"] === 1
             transform: translateX(-3px);
         }
 
-        /* FOOTER */
-
         footer {
             background: var(--emerald-dark);
             color: #d7e1d8;
@@ -707,7 +727,137 @@ $canBid = (int)$item["is_open"] === 1
             letter-spacing: 2px;
         }
 
-        /* TABLET */
+        /* CUSTOM BID CONFIRMATION MODAL */
+
+        .modal-overlay {
+            display: none;
+            position: fixed;
+            inset: 0;
+            z-index: 9999;
+            background: rgba(5, 25, 19, 0.68);
+            padding: 20px;
+            align-items: center;
+            justify-content: center;
+        }
+
+        .modal-overlay.show {
+            display: flex;
+        }
+
+        .confirmation-modal {
+            width: 100%;
+            max-width: 430px;
+            background: var(--ivory);
+            border: 1px solid var(--gold);
+            border-radius: 15px;
+            padding: 28px;
+            box-shadow: 0 20px 60px rgba(0, 0, 0, 0.25);
+            animation: modalAppear 0.2s ease-out;
+        }
+
+        @keyframes modalAppear {
+            from {
+                opacity: 0;
+                transform: translateY(12px);
+            }
+            to {
+                opacity: 1;
+                transform: translateY(0);
+            }
+        }
+
+        .modal-symbol {
+            width: 52px;
+            height: 52px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            margin: 0 auto 15px;
+            border-radius: 50%;
+            background: #f4efdf;
+            color: #a18342;
+            font-size: 27px;
+        }
+
+        .confirmation-modal h2 {
+            margin: 0 0 10px;
+            text-align: center;
+            color: var(--emerald);
+            font-family: 'Playfair Display', serif;
+            font-size: 25px;
+        }
+
+        .modal-description {
+            color: var(--muted);
+            font-size: 14px;
+            line-height: 1.7;
+            text-align: center;
+            margin: 0 0 20px;
+        }
+
+        .modal-summary {
+            background: #f7f8f3;
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            padding: 15px;
+            margin-bottom: 22px;
+        }
+
+        .summary-label {
+            display: block;
+            color: var(--muted);
+            font-size: 10px;
+            font-weight: 800;
+            letter-spacing: 1px;
+            text-transform: uppercase;
+            margin-bottom: 5px;
+        }
+
+        .summary-value {
+            display: block;
+            color: var(--emerald);
+            font-weight: 700;
+            font-size: 15px;
+            overflow-wrap: anywhere;
+        }
+
+        .summary-price {
+            color: #a18342;
+            font-family: 'Playfair Display', serif;
+            font-size: 25px;
+            font-weight: 700;
+        }
+
+        .modal-actions {
+            display: flex;
+            gap: 11px;
+        }
+
+        .modal-actions button {
+            min-height: 48px;
+            flex: 1;
+            font-size: 13px;
+        }
+
+        .cancel-button {
+            background: #edf0eb;
+            color: #526459;
+        }
+
+        .cancel-button:hover {
+            background: #dfe6dd;
+            color: var(--emerald);
+            box-shadow: none;
+        }
+
+        .confirm-button {
+            background: var(--emerald);
+            color: white;
+        }
+
+        .confirm-button:hover {
+            background: #1d5a43;
+        }
 
         @media (max-width: 1024px) {
             header {
@@ -726,8 +876,6 @@ $canBid = (int)$item["is_open"] === 1
                 max-height: 390px;
             }
         }
-
-        /* SMALL TABLETS */
 
         @media (max-width: 768px) {
             .container {
@@ -755,8 +903,6 @@ $canBid = (int)$item["is_open"] === 1
                 padding: 22px;
             }
         }
-
-        /* MOBILE */
 
         @media (max-width: 600px) {
             header {
@@ -852,12 +998,18 @@ $canBid = (int)$item["is_open"] === 1
                 text-align: left;
             }
 
+            .modal-actions {
+                flex-direction: column;
+            }
+
+            .confirmation-modal {
+                padding: 23px;
+            }
+
             footer {
                 margin-top: 40px;
             }
         }
-
-        /* SMALL PHONES */
 
         @media (max-width: 380px) {
             header {
@@ -1001,7 +1153,7 @@ $canBid = (int)$item["is_open"] === 1
                     Enter an amount higher than the current price to participate in this auction.
                 </p>
 
-                <form method="POST">
+                <form method="POST" id="bidForm">
 
                     <input
                         type="hidden"
@@ -1017,13 +1169,14 @@ $canBid = (int)$item["is_open"] === 1
                         type="number"
                         id="bid_amount"
                         name="bid_amount"
-                        min="<?php echo e((float)$item["current_price"] + 0.01); ?>"
+                        min="<?php echo e($minimumBid); ?>"
+                        max="9999999999.99"
                         step="0.01"
                         placeholder="Enter your bid amount"
                         required
                     >
 
-                    <button type="submit">
+                    <button type="submit" id="submitBidButton">
                         Submit Your Bid
                     </button>
 
@@ -1096,6 +1249,183 @@ $canBid = (int)$item["is_open"] === 1
     <p>Discover. Bid. Own Something Special.</p>
     <p>© <?php echo date("Y"); ?> BIDORA. All rights reserved.</p>
 </footer>
+
+<!-- BID CONFIRMATION MODAL -->
+
+<div class="modal-overlay" id="bidModal" aria-hidden="true">
+
+    <div
+        class="confirmation-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="modalTitle"
+    >
+
+        <div class="modal-symbol">◇</div>
+
+        <h2 id="modalTitle">Confirm Your Bid</h2>
+
+        <p class="modal-description">
+            Please review your bid before submitting. Once confirmed,
+            your bid will be recorded in the auction.
+        </p>
+
+        <div class="modal-summary">
+
+            <span class="summary-label">Auction Item</span>
+            <span class="summary-value" id="modalItemName">
+                <?php echo e($item["item_name"]); ?>
+            </span>
+
+            <br>
+
+            <span class="summary-label">Your Bid Amount</span>
+            <span class="summary-value summary-price" id="modalBidAmount">
+                ₱0.00
+            </span>
+
+        </div>
+
+        <div class="modal-actions">
+
+            <button
+                type="button"
+                class="cancel-button"
+                id="cancelBid"
+            >
+                Go Back
+            </button>
+
+            <button
+                type="button"
+                class="confirm-button"
+                id="confirmBid"
+            >
+                Yes, Place Bid
+            </button>
+
+        </div>
+
+    </div>
+
+</div>
+
+<script>
+document.addEventListener("DOMContentLoaded", function () {
+
+    const bidForm = document.getElementById("bidForm");
+    const bidInput = document.getElementById("bid_amount");
+    const bidModal = document.getElementById("bidModal");
+
+    const cancelBid = document.getElementById("cancelBid");
+    const confirmBid = document.getElementById("confirmBid");
+
+    const modalBidAmount = document.getElementById("modalBidAmount");
+
+    if (
+        !bidForm ||
+        !bidInput ||
+        !bidModal ||
+        !cancelBid ||
+        !confirmBid
+    ) {
+        return;
+    }
+
+    let confirmedSubmission = false;
+
+    function openModal() {
+        const amount = Number(bidInput.value);
+
+        if (!Number.isFinite(amount) || amount <= 0) {
+            return;
+        }
+
+        modalBidAmount.textContent = "₱" + amount.toLocaleString("en-PH", {
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2
+        });
+
+        bidModal.classList.add("show");
+        bidModal.setAttribute("aria-hidden", "false");
+
+        cancelBid.focus();
+    }
+
+    function closeModal() {
+        bidModal.classList.remove("show");
+        bidModal.setAttribute("aria-hidden", "true");
+    }
+
+    bidForm.addEventListener("submit", function (event) {
+
+        if (confirmedSubmission) {
+            return;
+        }
+
+        event.preventDefault();
+
+        if (!bidForm.reportValidity()) {
+            return;
+        }
+
+        const amount = Number(bidInput.value);
+        const minimum = Number(bidInput.min);
+        const maximum = Number(bidInput.max);
+
+        if (
+            !Number.isFinite(amount) ||
+            amount < minimum ||
+            amount > maximum
+        ) {
+            bidInput.setCustomValidity(
+                "Your bid must be higher than the current price."
+            );
+            bidInput.reportValidity();
+            bidInput.setCustomValidity("");
+            return;
+        }
+
+        openModal();
+    });
+
+    cancelBid.addEventListener("click", function () {
+        closeModal();
+    });
+
+    confirmBid.addEventListener("click", function () {
+
+        if (confirmedSubmission) {
+            return;
+        }
+
+        confirmedSubmission = true;
+
+        confirmBid.disabled = true;
+        cancelBid.disabled = true;
+
+        confirmBid.textContent = "Submitting...";
+
+        bidForm.requestSubmit();
+    });
+
+    bidModal.addEventListener("click", function (event) {
+        if (event.target === bidModal) {
+            closeModal();
+        }
+    });
+
+    document.addEventListener("keydown", function (event) {
+        if (
+            event.key === "Escape" &&
+            bidModal.classList.contains("show")
+        ) {
+            closeModal();
+        }
+    });
+
+});
+</script>
 
 </body>
 </html>

@@ -4,98 +4,213 @@ session_start();
 
 require_once "../config/db.php";
 
-// Redirect users who are already logged in.
+// Accepted account roles.
+$allowedRoles = ["admin", "seller", "bidder"];
+
+// Redirect users who already have a valid login session.
 if (isset($_SESSION["user_id"])) {
-    if ($_SESSION["role"] === "admin") {
-        header("Location: ../admin/dashboard.php");
-    } elseif ($_SESSION["role"] === "seller") {
-        header("Location: ../user/seller_dashboard.php");
-    } elseif ($_SESSION["role"] === "bidder") {
-        header("Location: ../user/bidder_dashboard.php");
-    } else {
-        session_unset();
-        session_destroy();
-        header("Location: login.php");
+
+    $userId = filter_var($_SESSION["user_id"], FILTER_VALIDATE_INT);
+    $role = $_SESSION["role"] ?? "";
+
+    if ($userId !== false && $userId > 0 && in_array($role, $allowedRoles, true)) {
+
+        if ($role === "admin") {
+            header("Location: ../admin/dashboard.php");
+        } elseif ($role === "seller") {
+            header("Location: ../user/seller_dashboard.php");
+        } else {
+            header("Location: ../user/bidder_dashboard.php");
+        }
+
+        exit;
     }
 
-    exit;
+    // Clear an incomplete or invalid login session.
+    $_SESSION = [];
+    session_regenerate_id(true);
 }
 
 // Generate CSRF token.
-if (empty($_SESSION["csrf_token"])) {
+if (
+    !isset($_SESSION["csrf_token"]) ||
+    !is_string($_SESSION["csrf_token"])
+) {
     $_SESSION["csrf_token"] = bin2hex(random_bytes(32));
 }
 
 $error = "";
+$loginValue = "";
+
+// Basic session-based login attempt protection.
+$maxAttempts = 5;
+$cooldownSeconds = 60;
+
+$_SESSION["login_attempts"] = $_SESSION["login_attempts"] ?? 0;
+$_SESSION["login_blocked_until"] = $_SESSION["login_blocked_until"] ?? 0;
+
+if (!is_int($_SESSION["login_attempts"])) {
+    $_SESSION["login_attempts"] = 0;
+}
+
+if (!is_numeric($_SESSION["login_blocked_until"])) {
+    $_SESSION["login_blocked_until"] = 0;
+}
 
 if ($_SERVER["REQUEST_METHOD"] === "POST") {
 
-    // Validate CSRF token.
-    if (
-        !isset($_POST["csrf_token"]) ||
-        !hash_equals($_SESSION["csrf_token"], $_POST["csrf_token"])
-    ) {
-        $error = "Invalid request. Please refresh the page.";
+    // Check whether the login attempt is temporarily blocked.
+    $currentTime = time();
+
+    if ($_SESSION["login_blocked_until"] > $currentTime) {
+
+        $remaining = $_SESSION["login_blocked_until"] - $currentTime;
+
+        $error = "Too many unsuccessful login attempts. Please try again in "
+               . $remaining . " seconds.";
+
     } else {
 
-        $login = trim($_POST["login"] ?? "");
-        $password = $_POST["password"] ?? "";
+        // Clear an expired cooldown.
+        if ($_SESSION["login_blocked_until"] <= $currentTime) {
+            $_SESSION["login_blocked_until"] = 0;
+        }
 
-        if ($login === "" || $password === "") {
-            $error = "Please enter your username or email and password.";
+        // Validate submitted CSRF token safely.
+        $submittedToken = $_POST["csrf_token"] ?? "";
+
+        if (
+            !is_string($submittedToken) ||
+            !isset($_SESSION["csrf_token"]) ||
+            !is_string($_SESSION["csrf_token"]) ||
+            !hash_equals($_SESSION["csrf_token"], $submittedToken)
+        ) {
+
+            $error = "Invalid request. Please refresh the page.";
+
         } else {
 
-            try {
-                $stmt = $pdo->prepare(
-                    "SELECT user_id, full_name, username, email, password, role
-                     FROM users
-                     WHERE username = :username OR email = :email
-                     LIMIT 1"
-                );
+            // Validate input types.
+            $submittedLogin = $_POST["login"] ?? "";
+            $submittedPassword = $_POST["password"] ?? "";
 
-                $stmt->execute([
-                    ":username" => $login,
-                    ":email" => $login
-                ]);
+            if (
+                !is_string($submittedLogin) ||
+                !is_string($submittedPassword)
+            ) {
 
-                $user = $stmt->fetch();
+                $error = "Invalid login information. Please try again.";
 
-                if ($user && password_verify($password, $user["password"])) {
+            } else {
 
-                    // Accept only recognized account roles.
-                    if (!in_array($user["role"], ["admin", "seller", "bidder"], true)) {
-                        $error = "This account has an invalid role.";
-                    } else {
+                $loginValue = trim($submittedLogin);
+                $password = $submittedPassword;
 
-                        // Regenerate session ID after successful login.
-                        session_regenerate_id(true);
+                if ($loginValue === "" || $password === "") {
 
-                        $_SESSION["user_id"] = $user["user_id"];
-                        $_SESSION["full_name"] = $user["full_name"];
-                        $_SESSION["username"] = $user["username"];
-                        $_SESSION["role"] = $user["role"];
-
-                        // Generate a new CSRF token.
-                        $_SESSION["csrf_token"] = bin2hex(random_bytes(32));
-
-                        // Redirect according to account role.
-                        if ($user["role"] === "admin") {
-                            header("Location: ../admin/dashboard.php");
-                        } elseif ($user["role"] === "seller") {
-                            header("Location: ../user/seller_dashboard.php");
-                        } elseif ($user["role"] === "bidder") {
-                            header("Location: ../user/bidder_dashboard.php");
-                        }
-
-                        exit;
-                    }
+                    $error = "Please enter your username or email and password.";
 
                 } else {
-                    $error = "Incorrect username/email or password.";
-                }
 
-            } catch (PDOException $e) {
-                $error = "Unable to log in right now. Please try again.";
+                    try {
+
+                        $stmt = $pdo->prepare(
+                            "SELECT
+                                user_id,
+                                full_name,
+                                username,
+                                email,
+                                password,
+                                role
+                             FROM users
+                             WHERE username = :username
+                                OR email = :email
+                             LIMIT 1"
+                        );
+
+                        $stmt->execute([
+                            ":username" => $loginValue,
+                            ":email" => $loginValue
+                        ]);
+
+                        $user = $stmt->fetch();
+
+                        if (
+                            $user &&
+                            password_verify($password, $user["password"])
+                        ) {
+
+                            // Accept only recognized account roles.
+                            if (!in_array($user["role"], $allowedRoles, true)) {
+
+                                $error = "This account has an invalid role.";
+
+                            } else {
+
+                                // Regenerate session ID after successful login.
+                                session_regenerate_id(true);
+
+                                // Save account information.
+                                $_SESSION["user_id"] = $user["user_id"];
+                                $_SESSION["full_name"] = $user["full_name"];
+                                $_SESSION["username"] = $user["username"];
+                                $_SESSION["role"] = $user["role"];
+
+                                // Reset unsuccessful login attempts.
+                                unset(
+                                    $_SESSION["login_attempts"],
+                                    $_SESSION["login_blocked_until"]
+                                );
+
+                                // Generate a new CSRF token.
+                                $_SESSION["csrf_token"] = bin2hex(random_bytes(32));
+
+                                // Redirect according to account role.
+                                if ($user["role"] === "admin") {
+                                    header("Location: ../admin/dashboard.php");
+                                } elseif ($user["role"] === "seller") {
+                                    header("Location: ../user/seller_dashboard.php");
+                                } else {
+                                    header("Location: ../user/bidder_dashboard.php");
+                                }
+
+                                exit;
+                            }
+
+                        } else {
+
+                            // Count unsuccessful login attempts.
+                            $_SESSION["login_attempts"]++;
+
+                            if ($_SESSION["login_attempts"] >= $maxAttempts) {
+
+                                $_SESSION["login_blocked_until"] =
+                                    time() + $cooldownSeconds;
+
+                                $_SESSION["login_attempts"] = 0;
+
+                                $error = "Too many unsuccessful login attempts. "
+                                       . "Please wait 60 seconds before trying again.";
+
+                            } else {
+
+                                $remainingAttempts =
+                                    $maxAttempts - $_SESSION["login_attempts"];
+
+                                $error = "Incorrect username/email or password. "
+                                       . $remainingAttempts
+                                       . " attempt(s) remaining.";
+                            }
+                        }
+
+                    } catch (PDOException $e) {
+
+                        // Record technical details in the server error log.
+                        error_log("BIDORA login database error: " . $e->getMessage());
+
+                        $error = "Unable to log in right now. Please try again.";
+                    }
+                }
             }
         }
     }
@@ -399,16 +514,19 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
             >
 
             <label for="login">USERNAME OR EMAIL</label>
+
             <input
                 type="text"
                 id="login"
                 name="login"
                 placeholder="Enter your username or email"
                 autocomplete="username"
+                value="<?= htmlspecialchars($loginValue, ENT_QUOTES, "UTF-8") ?>"
                 required
             >
 
             <label for="password">PASSWORD</label>
+
             <input
                 type="password"
                 id="password"
